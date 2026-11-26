@@ -431,25 +431,17 @@ var createScene = function () {
   // - skipPointerMovePicking + escala adaptativa GPU
   // =========================================================================
   scene.skipPointerMovePicking = true;
-  scene.skipFrustumClipping = true;
-  scene.useGeometryIdsMap = true;
-  scene.useMaterialMeshMap = true;
-  scene.pointerMovePredicate = () => false;
-  scene.pointerDownPredicate = () => false;
-  scene.pointerUpPredicate = () => false;
   scene.autoClear = false; // El SkyDome cubre el 100% del lienzo; ahorra limpiar el buffer de color cada frame
   scene.autoClearDepthAndStencil = true;
   scene.blockMaterialDirtyMechanism = true;
   try {
     if (BABYLON.ScenePerformancePriority) {
-      scene.performancePriority = BABYLON.ScenePerformancePriority.Aggressive;
+      scene.performancePriority = BABYLON.ScenePerformancePriority.Intermediate;
     }
   } catch (e) {}
-  const baseDpr = Math.max(1.0, Math.min(2.0, window.devicePixelRatio || 1));
-  let dynHwScale = baseDpr;
-  const maxHwScale = Math.max(1.75, baseDpr * 1.65);
   try {
-    engine.setHardwareScalingLevel(dynHwScale);
+    const dpr = window.devicePixelRatio || 1;
+    engine.setHardwareScalingLevel(Math.max(1.0, dpr / 1.1));
   } catch (e) {}
 
   const hemi = new BABYLON.HemisphericLight('hemi', new BABYLON.Vector3(0.2, 1, 0.3), scene);
@@ -489,7 +481,6 @@ var createScene = function () {
     m.specularColor = new BABYLON.Color3(spec, spec, spec);
     if (emissiveHex) m.emissiveColor = BABYLON.Color3.FromHexString(emissiveHex);
     if (alpha < 1) m.alpha = alpha;
-    m.maxSimultaneousLights = 2;
     m.freeze();
     matCache[k] = m;
     return m;
@@ -504,122 +495,8 @@ var createScene = function () {
     m.diffuseTexture = tex;
     m.specularColor = new BABYLON.Color3(spec, spec, spec);
     if (emissive) m.emissiveColor = BABYLON.Color3.FromHexString(emissive);
-    m.maxSimultaneousLights = 2;
-    m.freeze();
     matCache[mk] = m;
     return m;
-  }
-
-  // Material compartido con Vertex Colors para fusionar decenas de mallas sólidas en 1 solo draw call!
-  const vcMat = new BABYLON.StandardMaterial('vcSharedMat', scene);
-  vcMat.diffuseColor = new BABYLON.Color3(1, 1, 1);
-  vcMat.specularColor = new BABYLON.Color3(0.22, 0.22, 0.22);
-  vcMat.maxSimultaneousLights = 2;
-  vcMat.freeze();
-
-  function isSolidBakeable(m) {
-    if (!m || !m.material || !m.getTotalVertices || m.getTotalVertices() === 0) return false;
-    const mat = m.material;
-    if (mat.diffuseTexture || mat.emissiveTexture || mat.alpha < 0.999) return false;
-    if (mat.emissiveColor && (mat.emissiveColor.r > 0.001 || mat.emissiveColor.g > 0.001 || mat.emissiveColor.b > 0.001)) return false;
-    return !!mat.diffuseColor;
-  }
-
-  function bakeColorToMesh(m) {
-    const c = m.material.diffuseColor;
-    const n = m.getTotalVertices();
-    const cols = new Float32Array(n * 4);
-    for (let i = 0; i < n; i++) {
-      const o = i * 4;
-      cols[o] = c.r; cols[o + 1] = c.g; cols[o + 2] = c.b; cols[o + 3] = 1;
-    }
-    m.setVerticesData(BABYLON.VertexBuffer.ColorKind, cols, false);
-    m.material = vcMat;
-  }
-
-  // Fusiona mallas hijas de un TransformNode preservando su espacio local exacto (reduce draw calls 5x-20x!)
-  function mergeNodeMeshes(targetNode, deep = true, excludeSet = null, freezeStatic = false) {
-    if (!targetNode) return;
-    const savedParent = targetNode.parent;
-    const savedPos = targetNode.position.clone();
-    const savedRot = targetNode.rotation.clone();
-    const savedScale = targetNode.scaling.clone();
-
-    targetNode.parent = null;
-    targetNode.position.set(0, 0, 0);
-    targetNode.rotation.set(0, 0, 0);
-    targetNode.scaling.set(1, 1, 1);
-    targetNode.computeWorldMatrix(true);
-
-    const allMeshes = targetNode.getChildMeshes(!deep);
-    const vcList = [];
-    const byMat = new Map();
-
-    for (let i = 0; i < allMeshes.length; i++) {
-      const m = allMeshes[i];
-      if (!m || m.isDisposed() || !m.getTotalVertices || m.getTotalVertices() === 0) continue;
-      if (excludeSet) {
-        let cur = m, skip = false;
-        while (cur && cur !== targetNode) {
-          if (excludeSet.has(cur)) { skip = true; break; }
-          cur = cur.parent;
-        }
-        if (skip) continue;
-      }
-      m.receiveShadows = false;
-      m.isPickable = false;
-      m.computeWorldMatrix(true);
-      if (isSolidBakeable(m)) {
-        bakeColorToMesh(m);
-        vcList.push(m);
-      } else if (m.material) {
-        const key = m.material.uniqueId;
-        if (!byMat.has(key)) byMat.set(key, []);
-        byMat.get(key).push(m);
-      }
-    }
-
-    const finalizeMerged = (merged) => {
-      if (!merged) return;
-      merged.parent = targetNode;
-      merged.position.set(0, 0, 0);
-      merged.rotation.set(0, 0, 0);
-      merged.scaling.set(1, 1, 1);
-      merged.isPickable = false;
-      merged.receiveShadows = false;
-      if (freezeStatic) {
-        merged.alwaysSelectAsActiveMesh = true;
-        merged.doNotSyncBoundingInfo = true;
-        merged.freezeWorldMatrix();
-      }
-    };
-
-    if (vcList.length > 1) {
-      const mergedVc = BABYLON.Mesh.MergeMeshes(vcList, true, true, undefined, false, false);
-      if (mergedVc) { mergedVc.material = vcMat; finalizeMerged(mergedVc); }
-    } else if (vcList.length === 1 && freezeStatic) {
-      vcList[0].alwaysSelectAsActiveMesh = true;
-      vcList[0].doNotSyncBoundingInfo = true;
-      vcList[0].freezeWorldMatrix();
-    }
-
-    byMat.forEach((group) => {
-      if (group.length > 1) {
-        const mat = group[0].material;
-        const merged = BABYLON.Mesh.MergeMeshes(group, true, true, undefined, false, false);
-        if (merged) { merged.material = mat; finalizeMerged(merged); }
-      } else if (group.length === 1 && freezeStatic) {
-        group[0].alwaysSelectAsActiveMesh = true;
-        group[0].doNotSyncBoundingInfo = true;
-        group[0].freezeWorldMatrix();
-      }
-    });
-
-    targetNode.parent = savedParent;
-    targetNode.position.copyFrom(savedPos);
-    targetNode.rotation.copyFrom(savedRot);
-    targetNode.scaling.copyFrom(savedScale);
-    targetNode.computeWorldMatrix(true);
   }
 
   // Textura de Césped Pintado HD (512x512 con luz orgánica, tréboles y profundidad)
@@ -844,10 +721,10 @@ var createScene = function () {
     [...state.zombies].forEach((z) => z.root && z.root.dispose());
     [...state.dyingZombies].forEach((z) => z.root && z.root.dispose());
     [...state.projectiles].forEach((pr) => { if (pr.mesh && !pr.mesh.isDisposed()) { pr.mesh.isVisible = false; projPool.push(pr.mesh); } });
-    [...state.suns].forEach((s) => { if (s.root) releaseSunNode(s.root); });
+    [...state.suns].forEach((s) => s.root && s.root.dispose());
     [...state.mowers].forEach((m) => m.root && m.root.dispose());
     [...state.particles].forEach((pt) => { if (pt.mesh && !pt.mesh.isDisposed()) { pt.mesh.isVisible = false; partPool.push(pt.mesh); } });
-    [...state.scorchMarks].forEach((sc) => { if (sc.mesh && !sc.mesh.isDisposed()) { sc.mesh.isVisible = false; scorchPool.push(sc.mesh); } });
+    [...state.scorchMarks].forEach((sc) => { if (sc.mesh) sc.mesh.dispose(); if (sc.mat) sc.mat.dispose(); });
     state.plants = []; state.zombies = []; state.dyingZombies = []; state.projectiles = [];
     state.suns = []; state.mowers = []; state.particles = []; state.scorchMarks = [];
     state.bossRef = null; state.telefericoCabin = null; state.deptFlag = null; state.mineCart = null; state.menuActors = null;
@@ -877,10 +754,8 @@ var createScene = function () {
         ctx.beginPath(); ctx.ellipse((i * 73) % s, 140 + (i % 4) * 35, 55, 14, 0, 0, Math.PI * 2); ctx.fill();
       }
     }, 0, 1, 1, '#ffffff');
-    skyMat.unfreeze();
     skyMat.disableLighting = true;
     skyMat.emissiveTexture = skyMat.diffuseTexture;
-    skyMat.freeze();
     skyDome.material = skyMat;
     skyDome.isPickable = false;
     skyDome.parent = root;
@@ -1935,7 +1810,6 @@ var createScene = function () {
         const lgt = BABYLON.MeshBuilder.CreateSphere('hl', { diameter: 0.16 }, scene);
         lgt.position.set(0.55, 0.12, fz); lgt.material = getMat('#fef9c3', 0, '#fde047'); lgt.parent = mRoot;
       });
-      mergeNodeMeshes(mRoot, true, null, false);
       state.mowers.push({ row: r, root: mRoot, active: false, used: false });
     });
 
@@ -1944,15 +1818,16 @@ var createScene = function () {
     hov.material = getMat('#fde047', 0, '#facc15', 0.5);
     hov.isPickable = false; hov.isVisible = false; hov.parent = root;
     state.hoverTile = hov;
-
-    // Fusión estática masiva de todo el escenario (reduce ~300 draw calls a ~15 draw calls!)
-    const dynNodes = new Set([skyDome, state.telefericoCabin, state.deptFlag, state.mineCart, state.hoverTile].filter(Boolean));
-    skyDome.isPickable = false;
-    skyDome.alwaysSelectAsActiveMesh = true;
-    skyDome.freezeWorldMatrix();
-    mergeNodeMeshes(root, true, dynNodes, true);
-    if (state.telefericoCabin) mergeNodeMeshes(state.telefericoCabin, true, null, false);
-    if (state.mineCart) mergeNodeMeshes(state.mineCart, true, null, false);
+    // Congelar matrices de mallas estáticas para máximo rendimiento (60 FPS)
+    const dynNodes = new Set([state.telefericoCabin, state.deptFlag, state.mineCart, state.hoverTile].filter(Boolean));
+    root.getChildMeshes(false).forEach((m) => {
+      let cur = m, isDyn = false;
+      while (cur) { if (dynNodes.has(cur)) { isDyn = true; break; } cur = cur.parent; }
+      if (!isDyn) {
+        m.freezeWorldMatrix();
+        if (!m.metadata || !m.metadata.isTile) m.isPickable = false;
+      }
+    });
   }
 
   // =======================================================================
@@ -2072,7 +1947,6 @@ var createScene = function () {
       const spark = BABYLON.MeshBuilder.CreateSphere('asp', { diameter: 0.36 }, scene);
       spark.position.set(0.22, 1.6, 0); spark.material = getMat('#fef08a', 0, '#f97316'); spark.parent = root;
     }
-    mergeNodeMeshes(root, true, null, false);
     return root;
   }
 
@@ -2500,19 +2374,9 @@ var createScene = function () {
     cShad.material = getMat('#090d16', 0, null, 0.32); cShad.isPickable = false; cShad.parent = root;
 
     const hpBg = BABYLON.MeshBuilder.CreateBox('hpBg', { width: 0.1, height: 0.12, depth: cfg.isBoss ? 1.55 : 0.96 }, scene);
-    hpBg.position.set(0, 3.12, 0); hpBg.material = getMat('#111827', 0); hpBg.isPickable = false; hpBg.parent = root;
+    hpBg.position.set(0, 3.12, 0); hpBg.material = getMat('#111827', 0); hpBg.parent = root;
     const hpBar = BABYLON.MeshBuilder.CreateBox('hpBar', { width: 0.12, height: 0.09, depth: cfg.isBoss ? 1.48 : 0.9 }, scene);
-    hpBar.position.set(0, 3.12, 0); hpBar.material = getMat(cfg.isBoss ? '#ef4444' : '#22c55e', 0, cfg.isBoss ? '#dc2626' : '#16a34a'); hpBar.isPickable = false; hpBar.parent = root;
-
-    // Fusión por articulación: reduce ~25 draw calls por zombi a ~8 draw calls manteniendo toda la animación!
-    mergeNodeMeshes(legL, true, null, false);
-    mergeNodeMeshes(legR, true, null, false);
-    mergeNodeMeshes(armL, true, null, false);
-    mergeNodeMeshes(armR, true, null, false);
-    if (hatMesh) mergeNodeMeshes(hatMesh, true, null, false);
-    mergeNodeMeshes(head, false, hatMesh ? new Set([hatMesh]) : null, false);
-    mergeNodeMeshes(body, false, capeMesh ? new Set([capeMesh]) : null, false);
-    if (capeMesh) { capeMesh.isPickable = false; capeMesh.receiveShadows = false; }
+    hpBar.position.set(0, 3.12, 0); hpBar.material = getMat(cfg.isBoss ? '#ef4444' : '#22c55e', 0, cfg.isBoss ? '#dc2626' : '#16a34a'); hpBar.parent = root;
 
     return { root, body, legL, legR, armL, armR, torso, head, hatMesh, capeMesh, hpBg, hpBar };
   }
@@ -2786,7 +2650,7 @@ var createScene = function () {
   scene.onDisposeObservable.add(() => { SoundFX.stopMenuTheme(); SoundFX.stopLevelBGM(); SoundFX.stopAnthem(); if (ui && ui.parentElement) ui.remove(); });
 
   const hud = document.createElement('div');
-  hud.style.cssText = 'display:none;position:absolute;top:5px;left:50%;transform:translateX(-50%);max-width:calc(100% - 12px);background:rgba(15,23,42,0.93);border:1.5px solid rgba(250,204,21,0.78);border-radius:10px;padding:3px 6px;align-items:center;gap:5px;flex-wrap:nowrap;overflow-x:auto;pointer-events:auto;';
+  hud.style.cssText = 'display:none;position:absolute;top:5px;left:50%;transform:translateX(-50%);max-width:calc(100% - 12px);background:rgba(15,23,42,0.82);border:1.5px solid rgba(250,204,21,0.75);border-radius:10px;padding:3px 6px;align-items:center;gap:5px;flex-wrap:nowrap;overflow-x:auto;pointer-events:auto;backdrop-filter:blur(6px);';
   ui.appendChild(hud);
 
   const sunBadge = document.createElement('div');
@@ -2814,11 +2678,6 @@ var createScene = function () {
   const waveBadge = document.createElement('span');
   waveBadge.style.cssText = 'font-size:11px;font-weight:700;color:#fde047;white-space:nowrap;padding:0 3px;';
   rightWrap.appendChild(waveBadge);
-
-  const fpsBadge = document.createElement('span');
-  fpsBadge.textContent = '60 FPS';
-  fpsBadge.style.cssText = 'font-size:10px;font-weight:800;color:#4ade80;background:rgba(20,83,45,0.65);border:1px solid rgba(74,222,128,0.45);border-radius:5px;padding:2px 5px;white-space:nowrap;flex-shrink:0;';
-  rightWrap.appendChild(fpsBadge);
 
   const makeToolBtn = (txt, fn) => {
     const b = document.createElement('button');
@@ -3218,7 +3077,7 @@ var createScene = function () {
       <!-- Interfaz limpia estilo PvZ clásico -->
       <div style="position:relative;z-index:2;width:100%;height:100%;display:flex;align-items:center;justify-content:space-between;padding:16px 22px;gap:14px;pointer-events:none;">
         <div style="display:flex;flex-direction:column;justify-content:space-between;height:100%;max-width:46%;pointer-events:none;">
-          <div style="background:rgba(15,23,42,0.88);border:2px solid #facc15;border-radius:16px;padding:11px 16px;box-shadow:0 12px 32px rgba(0,0,0,0.45);align-self:flex-start;">
+          <div style="background:rgba(15,23,42,0.72);border:2px solid #facc15;border-radius:16px;padding:11px 16px;backdrop-filter:blur(5px);box-shadow:0 12px 32px rgba(0,0,0,0.45);align-self:flex-start;">
             <div style="height:5px;background:linear-gradient(90deg,#d52b1e 33%,#f9e300 33% 66%,#007934 66%);border-radius:4px;margin-bottom:6px;"></div>
             <h1 style="margin:0;font-size:22px;line-height:1.1;color:#fde047;text-shadow:0 2px 0 #7c2d12;">PLANTAS VS. ZOMBIS 3D</h1>
             <div style="font-size:12px;font-weight:800;color:#4ade80;letter-spacing:0.8px;">EDICIÓN BOLIVIA • 6 DEPARTAMENTOS</div>
@@ -3227,7 +3086,7 @@ var createScene = function () {
 
         </div>
 
-        <div style="background:rgba(15,23,42,0.92);border:2px solid #facc15;border-radius:18px;padding:15px;width:375px;max-width:54%;max-height:94%;overflow-y:auto;pointer-events:auto;box-shadow:0 20px 56px rgba(0,0,0,0.65);">
+        <div style="background:rgba(15,23,42,0.86);border:2px solid #facc15;border-radius:18px;padding:15px;width:375px;max-width:54%;max-height:94%;overflow-y:auto;pointer-events:auto;backdrop-filter:blur(8px);box-shadow:0 20px 56px rgba(0,0,0,0.65);">
           <button id="pvz3d-play-main" style="width:100%;background:linear-gradient(180deg,#22c55e,#15803d);color:#fff;border:2px solid #fde047;border-radius:12px;padding:11px 14px;font-size:15.5px;font-weight:900;cursor:pointer;margin-bottom:10px;text-shadow:0 2px 0 #14532d;box-shadow:0 6px 18px rgba(22,163,74,0.45);">▶ JUGAR AVENTURA</button>
           <div style="font-size:10.5px;font-weight:800;color:#cbd5e1;margin-bottom:7px;letter-spacing:0.6px;text-align:center;">SELECCIONAR DEPARTAMENTO:</div>
           <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-bottom:11px;">${gridHtml}</div>
@@ -3303,55 +3162,39 @@ var createScene = function () {
         }
       };
 
-      // Pre-render de los sprites del Sol Inti (0 gradientes por frame -> 60 FPS constantes en menú!)
-      const sunBaseR = 40;
-      const sunSprSize = Math.ceil(sunBaseR * 5.2);
-      const sunSprHalf = sunSprSize / 2;
-      const sunRaysCv = document.createElement('canvas');
-      sunRaysCv.width = sunSprSize; sunRaysCv.height = sunSprSize;
-      const srCtx = sunRaysCv.getContext('2d');
-      srCtx.translate(sunSprHalf, sunSprHalf);
-      const halo0 = srCtx.createRadialGradient(0, 0, sunBaseR * 0.3, 0, 0, sunBaseR * 2.5);
-      halo0.addColorStop(0, 'rgba(254,240,138,0.72)');
-      halo0.addColorStop(0.45, 'rgba(245,158,11,0.34)');
-      halo0.addColorStop(1, 'rgba(245,158,11,0)');
-      srCtx.fillStyle = halo0; srCtx.beginPath(); srCtx.arc(0, 0, sunBaseR * 2.5, 0, Math.PI * 2); srCtx.fill();
-      for (let k = 0; k < 12; k++) {
-        const a = (k / 12) * Math.PI * 2;
-        const len = k % 2 === 0 ? sunBaseR * 1.52 : sunBaseR * 1.28;
-        srCtx.save(); srCtx.rotate(a);
-        const rg = srCtx.createLinearGradient(0, -sunBaseR * 0.65, 0, -len);
-        rg.addColorStop(0, 'rgba(254,243,199,0.95)');
-        rg.addColorStop(0.55, 'rgba(250,204,21,0.88)');
-        rg.addColorStop(1, 'rgba(234,88,12,0)');
-        srCtx.fillStyle = rg;
-        srCtx.beginPath(); srCtx.moveTo(-sunBaseR * 0.22, -sunBaseR * 0.68); srCtx.lineTo(0, -len); srCtx.lineTo(sunBaseR * 0.22, -sunBaseR * 0.68); srCtx.closePath(); srCtx.fill();
-        srCtx.restore();
-      }
-      const sunCoreCv = document.createElement('canvas');
-      sunCoreCv.width = sunSprSize; sunCoreCv.height = sunSprSize;
-      const scCtx = sunCoreCv.getContext('2d');
-      scCtx.translate(sunSprHalf, sunSprHalf);
-      const core0 = scCtx.createRadialGradient(-sunBaseR * 0.22, -sunBaseR * 0.22, sunBaseR * 0.12, 0, 0, sunBaseR);
-      core0.addColorStop(0, '#fffbeb'); core0.addColorStop(0.45, '#fde047'); core0.addColorStop(0.82, '#f59e0b'); core0.addColorStop(1, '#d97706');
-      scCtx.fillStyle = core0; scCtx.beginPath(); scCtx.arc(0, 0, sunBaseR * 0.92, 0, Math.PI * 2); scCtx.fill();
-      scCtx.strokeStyle = 'rgba(255,251,235,0.88)'; scCtx.lineWidth = 2.6;
-      scCtx.beginPath(); scCtx.arc(0, 0, sunBaseR * 0.72, 0, Math.PI * 2); scCtx.stroke();
-      scCtx.fillStyle = 'rgba(255,255,255,0.7)';
-      scCtx.beginPath(); scCtx.ellipse(-sunBaseR * 0.28, -sunBaseR * 0.3, sunBaseR * 0.26, sunBaseR * 0.14, -0.55, 0, Math.PI * 2); scCtx.fill();
-
       const drawIntiSun = (cx, cy, R, rot, alpha = 1) => {
-        const sc = R / sunBaseR;
-        const drawSz = sunSprSize * sc;
-        const half = drawSz * 0.5;
         ctx.save();
         ctx.globalAlpha = alpha;
         ctx.translate(cx, cy);
+        const halo = ctx.createRadialGradient(0, 0, R * 0.3, 0, 0, R * 2.5);
+        halo.addColorStop(0, 'rgba(254,240,138,0.72)');
+        halo.addColorStop(0.45, 'rgba(245,158,11,0.34)');
+        halo.addColorStop(1, 'rgba(245,158,11,0)');
+        ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(0, 0, R * 2.5, 0, Math.PI * 2); ctx.fill();
+
         ctx.save();
         ctx.rotate(rot);
-        ctx.drawImage(sunRaysCv, -half, -half, drawSz, drawSz);
+        for (let k = 0; k < 12; k++) {
+          const a = (k / 12) * Math.PI * 2;
+          const len = k % 2 === 0 ? R * 1.52 : R * 1.28;
+          ctx.save(); ctx.rotate(a);
+          const rg = ctx.createLinearGradient(0, -R * 0.65, 0, -len);
+          rg.addColorStop(0, 'rgba(254,243,199,0.95)');
+          rg.addColorStop(0.55, 'rgba(250,204,21,0.88)');
+          rg.addColorStop(1, 'rgba(234,88,12,0)');
+          ctx.fillStyle = rg;
+          ctx.beginPath(); ctx.moveTo(-R * 0.22, -R * 0.68); ctx.lineTo(0, -len); ctx.lineTo(R * 0.22, -R * 0.68); ctx.closePath(); ctx.fill();
+          ctx.restore();
+        }
         ctx.restore();
-        ctx.drawImage(sunCoreCv, -half, -half, drawSz, drawSz);
+
+        const core = ctx.createRadialGradient(-R * 0.22, -R * 0.22, R * 0.12, 0, 0, R);
+        core.addColorStop(0, '#fffbeb'); core.addColorStop(0.45, '#fde047'); core.addColorStop(0.82, '#f59e0b'); core.addColorStop(1, '#d97706');
+        ctx.fillStyle = core; ctx.beginPath(); ctx.arc(0, 0, R * 0.92, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = 'rgba(255,251,235,0.88)'; ctx.lineWidth = 2.6;
+        ctx.beginPath(); ctx.arc(0, 0, R * 0.72, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = 'rgba(255,255,255,0.7)';
+        ctx.beginPath(); ctx.ellipse(-R * 0.28, -R * 0.3, R * 0.26, R * 0.14, -0.55, 0, Math.PI * 2); ctx.fill();
         ctx.restore();
       };
 
@@ -3744,7 +3587,6 @@ var createScene = function () {
   // =======================================================================
   // Pool de partículas 3D con geometría compartida (cero creación/destrucción de buffers GPU en combate!)
   const partPool = [];
-  const scorchPool = [];
   const partProto = BABYLON.MeshBuilder.CreateSphere('ptProto', { diameter: 0.24, segments: 4 }, scene);
   partProto.isVisible = false; partProto.isPickable = false;
 
@@ -3771,27 +3613,20 @@ var createScene = function () {
     }
   }
 
-  const sunPool = [];
-  function releaseSunNode(root) {
-    if (!root || root.isDisposed()) return;
-    root.setEnabled(false);
-    sunPool.push(root);
-  }
-
   function spawnSun3D(x, startY, targetZ) {
-    let root = sunPool.pop();
-    if (!root || root.isDisposed()) {
-      root = new BABYLON.TransformNode('sunNode', scene);
-      const core = BABYLON.MeshBuilder.CreateSphere('sunCore', { diameter: 0.92, segments: 8 }, scene);
-      core.material = getMat('#fde047', 0.3, '#f59e0b'); core.isPickable = false; core.parent = root;
-      const ring = BABYLON.MeshBuilder.CreateTorus('sunRing', { diameter: 1.2, thickness: 0.14, tessellation: 12 }, scene);
-      ring.material = getMat('#f59e0b', 0.2, '#d97706'); ring.isPickable = false; ring.parent = root;
-    } else {
-      root.setEnabled(true);
-    }
+    const root = new BABYLON.TransformNode('sunNode', scene);
     root.position.set(x, startY, targetZ);
-    root.rotation.y = 0;
+    const core = BABYLON.MeshBuilder.CreateSphere('sunCore', { diameter: 0.92 }, scene);
+    core.material = getMat('#fde047', 0.3, '#f59e0b'); core.parent = root;
+    const ring = BABYLON.MeshBuilder.CreateTorus('sunRing', { diameter: 1.2, thickness: 0.14 }, scene);
+    ring.material = getMat('#f59e0b', 0.2, '#d97706'); ring.parent = root;
+    // Hitbox invisible generoso (diámetro 2.6) para agarrar soles al primer toque en celular o PC!
+    const hitSphere = BABYLON.MeshBuilder.CreateSphere('sunHit', { diameter: 2.6 }, scene);
+    hitSphere.visibility = 0; hitSphere.parent = root;
     const sunObj = { root, targetY: 0.72, life: 10.5, collected: false };
+    core.metadata = { isSun: true, sunObj };
+    ring.metadata = { isSun: true, sunObj };
+    hitSphere.metadata = { isSun: true, sunObj };
     state.suns.push(sunObj);
   }
 
@@ -3800,7 +3635,7 @@ var createScene = function () {
     sunObj.collected = true; SoundFX.collectSun();
     state.sun += 25; state.intiPower = Math.min(100, state.intiPower + 9);
     spawnParticles3D(sunObj.root.position.x, sunObj.root.position.y, sunObj.root.position.z, '#fde047', 6, 2.8);
-    releaseSunNode(sunObj.root);
+    sunObj.root.dispose();
     const idx = state.suns.indexOf(sunObj);
     if (idx !== -1) state.suns.splice(idx, 1);
     refreshHUD();
@@ -3847,24 +3682,15 @@ var createScene = function () {
         ctx.beginPath(); ctx.moveTo(sz / 2, sz / 2); ctx.lineTo(sz / 2 + Math.cos(ang) * 70, sz / 2 + Math.sin(ang) * 70); ctx.stroke();
       }
     });
-    if (!state._scorchMat) {
-      const m = new BABYLON.StandardMaterial('scMatShared', scene);
-      m.diffuseTexture = scTex; m.diffuseTexture.hasAlpha = true;
-      m.useAlphaFromDiffuseTexture = true;
-      m.specularColor = new BABYLON.Color3(0, 0, 0);
-      m.maxSimultaneousLights = 2;
-      m.freeze();
-      state._scorchMat = m;
-    }
-    let scMesh = scorchPool.pop();
-    if (!scMesh || scMesh.isDisposed()) {
-      scMesh = BABYLON.MeshBuilder.CreateGround('scorch', { width: CELL * 2.75, height: CELL * 2.75, subdivisions: 1 }, scene);
-      scMesh.material = state._scorchMat; scMesh.isPickable = false;
-    }
-    scMesh.isVisible = true;
-    scMesh.visibility = 0.95;
+    const scMat = new BABYLON.StandardMaterial(`scMat_${Date.now()}_${Math.random()}`, scene);
+    scMat.diffuseTexture = scTex; scMat.diffuseTexture.hasAlpha = true;
+    scMat.useAlphaFromDiffuseTexture = true;
+    scMat.specularColor = new BABYLON.Color3(0, 0, 0);
+    scMat.alpha = 0.95;
+    const scMesh = BABYLON.MeshBuilder.CreateGround('scorch', { width: CELL * 2.75, height: CELL * 2.75 }, scene);
     scMesh.position.set(plant.x, 0.105, plant.z);
-    state.scorchMarks.push({ mesh: scMesh, x: plant.x, z: plant.z, life: 12.0, maxLife: 12.0, healTick: 0 });
+    scMesh.material = scMat; scMesh.isPickable = false;
+    state.scorchMarks.push({ mesh: scMesh, mat: scMat, x: plant.x, z: plant.z, life: 12.0, maxLife: 12.0, healTick: 0 });
 
     for (let i = state.zombies.length - 1; i >= 0; i--) {
       const z = state.zombies[i];
@@ -4010,40 +3836,33 @@ var createScene = function () {
       return;
     }
     if (state.mode !== 'playing') return;
-    const pickGridCell = () => {
-      const ray = scene.createPickingRay(scene.pointerX, scene.pointerY, BABYLON.Matrix.Identity(), camera);
-      if (!ray || Math.abs(ray.direction.y) < 1e-5) return null;
-      const tHit = (0.09 - ray.origin.y) / ray.direction.y;
-      if (tHit <= 0) return null;
-      const wx = ray.origin.x + ray.direction.x * tHit;
-      const wz = ray.origin.z + ray.direction.z * tHit;
-      const col = Math.floor((wx - 1.0) / CELL + 4.5);
-      const row = Math.floor(2.5 - wz / CELL);
-      if (row < 0 || row >= ROWS || col < 0 || col >= COLS) return null;
-      if (!state.levelCfg || !state.levelCfg.activeRows.includes(row)) return null;
-      return { row, col };
-    };
     if (pi.type === BABYLON.PointerEventTypes.POINTERMOVE) {
       if (!state.selectedPlant && !state.shovelMode) { if (state.hoverTile) state.hoverTile.isVisible = false; return; }
-      const cell = pickGridCell();
-      if (cell) {
-        const { x, z } = cellToWorld(cell.row, cell.col);
+      const nowMs = performance.now();
+      if (state._lastPickMs && nowMs - state._lastPickMs < 45) return;
+      state._lastPickMs = nowMs;
+      const pick = scene.pick(scene.pointerX, scene.pointerY, (m) => m.metadata && m.metadata.isTile);
+      if (pick && pick.hit && pick.pickedMesh) {
+        const { row, col } = pick.pickedMesh.metadata;
+        const { x, z } = cellToWorld(row, col);
         state.hoverTile.position.set(x, 0.14, z); state.hoverTile.isVisible = true;
       } else if (state.hoverTile) state.hoverTile.isVisible = false;
     } else if (pi.type === BABYLON.PointerEventTypes.POINTERDOWN) {
       SoundFX.init();
-      // 1. Proximidad en pantalla (radio 75px) para agarrar cualquier sol al instante en celular o PC sin raycast!
-      const cw = canvas.clientWidth || engine.getRenderWidth(), ch = canvas.clientHeight || engine.getRenderHeight();
-      const vp = camera.viewport.toGlobal(cw, ch);
+      // 1. Primero comprobar proximidad en pantalla (radio 65px) para agarrar cualquier sol al instante en celular!
+      const rw = engine.getRenderWidth(), rh = engine.getRenderHeight();
+      const vp = camera.viewport.toGlobal(rw, rh);
       for (let i = state.suns.length - 1; i >= 0; i--) {
         const sObj = state.suns[i];
         const proj = BABYLON.Vector3.Project(sObj.root.position, BABYLON.Matrix.Identity(), scene.getTransformMatrix(), vp);
         const dx = proj.x - scene.pointerX, dy = proj.y - scene.pointerY;
-        if (dx * dx + dy * dy <= 75 * 75) { collectSun3D(sObj); return; }
+        if (dx * dx + dy * dy <= 65 * 65) { collectSun3D(sObj); return; }
       }
-      const cell = pickGridCell();
-      if (cell) {
-        const { row, col } = cell;
+      const sunPick = scene.pick(scene.pointerX, scene.pointerY, (m) => m.metadata && m.metadata.isSun);
+      if (sunPick && sunPick.hit && sunPick.pickedMesh) { collectSun3D(sunPick.pickedMesh.metadata.sunObj); return; }
+      const tilePick = scene.pick(scene.pointerX, scene.pointerY, (m) => m.metadata && m.metadata.isTile);
+      if (tilePick && tilePick.hit && tilePick.pickedMesh) {
+        const { row, col } = tilePick.pickedMesh.metadata;
         if (state.shovelMode) {
           if (state.grid[row][col]) { destroyPlant3D(state.grid[row][col]); SoundFX.hit(); state.shovelMode = false; refreshHUD(); }
           return;
@@ -4063,30 +3882,10 @@ var createScene = function () {
   window.addEventListener('keydown', onKey);
   scene.onDisposeObservable.add(() => window.removeEventListener('keydown', onKey));
 
-  let fpsFrames = 0, fpsAccum = 0;
   scene.registerBeforeRender(() => {
     const rawDt = Math.min(engine.getDeltaTime() / 1000, 0.05);
     const dt = rawDt * state.gameSpeed;
     const t = performance.now() * 0.001;
-
-    // Escalado adaptativo dinámico para mantener 60 FPS fluidos en cualquier PC o celular
-    if (state.mode === 'playing') {
-      fpsFrames++;
-      fpsAccum += rawDt;
-      if (fpsAccum >= 0.75) {
-        const fps = Math.round(fpsFrames / fpsAccum);
-        fpsFrames = 0; fpsAccum = 0;
-        fpsBadge.textContent = fps + ' FPS';
-        fpsBadge.style.color = fps >= 50 ? '#4ade80' : (fps >= 35 ? '#facc15' : '#f87171');
-        if (fps < 48 && dynHwScale < maxHwScale) {
-          dynHwScale = Math.min(maxHwScale, dynHwScale + 0.14);
-          try { engine.setHardwareScalingLevel(dynHwScale); } catch (e) {}
-        } else if (fps >= 58 && dynHwScale > baseDpr) {
-          dynHwScale = Math.max(baseDpr, dynHwScale - 0.07);
-          try { engine.setHardwareScalingLevel(dynHwScale); } catch (e) {}
-        }
-      }
-    }
 
     if (state.mode === 'menu' && state.menuActors) {
       // Paneo cinematográfico suave + vida real en el diorama 3D del menú!
@@ -4161,14 +3960,14 @@ var createScene = function () {
     for (let i = state.scorchMarks.length - 1; i >= 0; i--) {
       const sc = state.scorchMarks[i];
       sc.life -= dt;
-      sc.mesh.visibility = Math.max(0, (sc.life / sc.maxLife) * 0.95);
+      sc.mat.alpha = Math.max(0, (sc.life / sc.maxLife) * 0.95);
       sc.healTick += dt;
       if (sc.healTick > 1.35 && sc.life > 0.5) {
         sc.healTick = 0;
         spawnParticles3D(sc.x + (Math.random() - 0.5) * 3.2, 0.25, sc.z + (Math.random() - 0.5) * 3.2, '#4ade80', 3, 2.0);
       }
       if (sc.life <= 0) {
-        sc.mesh.isVisible = false; scorchPool.push(sc.mesh);
+        sc.mesh.dispose(); sc.mat.dispose();
         state.scorchMarks.splice(i, 1);
       }
     }
@@ -4202,7 +4001,7 @@ var createScene = function () {
       s.root.rotation.y += 1.9 * rawDt;
       if (s.root.position.y > s.targetY) s.root.position.y = Math.max(s.targetY, s.root.position.y - 3.2 * rawDt);
       s.life -= rawDt;
-      if (s.life <= 0) { releaseSunNode(s.root); state.suns.splice(i, 1); }
+      if (s.life <= 0) { s.root.dispose(); state.suns.splice(i, 1); }
     }
 
     if (state.zombiesSpawned < state.levelCfg.totalZombies) {
